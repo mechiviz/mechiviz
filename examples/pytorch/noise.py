@@ -2,10 +2,9 @@
 
 import mechiviz as mv
 import fastplotlib as fpl
-import wgpu
 import torch
 
-SIZE = 64  # 64 f32 per row = 256 bytes -> already row-aligned, no padding
+SIZE = 64
 
 
 class NoiseModel:

@@ -1,6 +1,5 @@
 import mechiviz as mv
 import fastplotlib as fpl
-import wgpu
 import torch
 
 SIZE = 64
