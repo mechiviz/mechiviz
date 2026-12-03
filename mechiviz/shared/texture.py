@@ -135,32 +135,6 @@ class _TensorTextureBase:
         """Force wgpu texture resolution."""
         self._resolve()
 
-    def as_image(
-        self,
-        clim=(0.0, 1.0),
-        cmap=None,
-        position=(0.0, 0.0, 0.0),
-        scale=1.0,
-        flip_y: bool = True,
-        interpolation: str = "nearest",
-    ):
-        """Get the underlying texture as an image that can be rendered."""
-        kwargs: dict[str, Any] = {"clim": clim, "interpolation": interpolation}
-        if cmap is not None:
-            kwargs["map"] = cmap
-        img = gfx.Image(
-            gfx.Geometry(grid=self.texture), gfx.ImageBasicMaterial(**kwargs)
-        )
-        sx, sy = (scale, scale) if isinstance(scale, (int, float)) else scale
-        x, y, z = position
-        if flip_y:
-            img.local.position = (x, y + self.height * sy, z)
-            img.local.scale = (sx, -sy, 1)
-        else:
-            img.local.position = (x, y, z)
-            img.local.scale = (sx, sy, 1)
-        return img
-
     def _check_shape(self, shape) -> None:
         """Ensure shape of tensor being updated matches expected shape."""
         if tuple(shape) != (self.height, self.width):

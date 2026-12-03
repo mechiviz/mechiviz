@@ -127,16 +127,6 @@ class _TensorBufferBase:
         """Force wgpu buffer resolution."""
         self._resolve()
 
-    def as_line(self, colors=(1.0, 1.0, 1.0, 1.0), thickness: float = 1.0, **material):
-        """Get the underlying buffer as a line that can be rendered."""
-        if self.n_channels != 3:
-            raise ValueError(
-                f"as_line() needs 3 channels (x, y, z), this buffer has "
-                f"{self.n_channels}"
-            )
-        mat = gfx.LineMaterial(thickness=thickness, color=colors, **material)
-        return gfx.Line(gfx.Geometry(positions=self.buffer), mat)
-
     def _check_shape(self, shape) -> None:
         """Ensure shape of tensor being updated matches expected shape."""
         shape = tuple(shape)
