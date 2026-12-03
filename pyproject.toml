@@ -21,11 +21,12 @@ dependencies = [
     "numpy",
     "wgpu==0.32.0",  # matches the vendored wgpu-native build (v29.0.1.1)
     "tinygrad",
-    "fastplotlib[imgui]",
+    "fastplotlib[imgui, notebook]",
     "glfw",
     "torch",
     "cuda-python",
     "tqdm>=4.70.1",
+    "scikit-learn>=1.9.1",
 ]
 
 [project.optional-dependencies]
