@@ -1,17 +1,14 @@
 import mechiviz as mv
 
 from tqdm import tqdm
-import time
 
 import numpy as np
 import fastplotlib as fpl
-import wgpu
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import datasets, transforms
-
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 torch.manual_seed(0)
@@ -75,25 +72,20 @@ for s in mnist_fig:
     s.tooltip.enabled = False
     s.toolbar = False
 
-USAGE_FLAGS = wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST
-
 inputs = mnist_fig["input"].add_image_grid(
     data=[np.full((28, 28), np.nan, dtype=np.float32) for _ in range(N)],
     shape=(8, 2),
     separation=(2, 2),
-    texture_usage=USAGE_FLAGS,
 )
 conv1 = mnist_fig["conv1 activations"].add_image_grid(
     data=[np.full((28, 28), np.nan, dtype=np.float32) for _ in range(32)],
     shape=(8, 4),
     separation=(2, 2),
-    texture_usage=USAGE_FLAGS,
 )
 conv2 = mnist_fig["conv2 activations"].add_image_grid(
     data=[np.full((14, 14), np.nan, dtype=np.float32) for _ in range(64)],
     shape=(8, 8),
     separation=(2, 2),
-    texture_usage=USAGE_FLAGS,
 )
 outputs = mnist_fig["output"].add_image_grid(
     data=[np.zeros((28, 28), dtype=np.float32) for _ in range(10)],
@@ -101,21 +93,7 @@ outputs = mnist_fig["output"].add_image_grid(
     separation=(2, 2),
     vmin=-0.42,
     vmax=2.82,
-    texture_usage=USAGE_FLAGS,
 )
-
-input_textures = [mv.TorchTensorTexture((28, 28)) for _ in range(N)]
-for g, t in zip(inputs, input_textures):
-    t.texture = g.data.buffer[0, 0]
-conv1_textures = [mv.TorchTensorTexture((28, 28)) for _ in range(32)]
-for g, t in zip(conv1, conv1_textures):
-    t.texture = g.data.buffer[0, 0]
-conv2_textures = [mv.TorchTensorTexture((14, 14)) for _ in range(64)]
-for g, t in zip(conv2, conv2_textures):
-    t.texture = g.data.buffer[0, 0]
-output_textures = [mv.TorchTensorTexture((28, 28)) for _ in range(10)]
-for g, t in zip(outputs, output_textures):
-    t.texture = g.data.buffer[0, 0]
 
 for g in inputs:
     g.vmin, g.vmax = -0.42, 2.82
@@ -124,9 +102,29 @@ for g in conv1:
 for g in conv2:
     g.vmin, g.vmax = 0, 1
 
+# persistent tensors the graphics are linked to; refresh() writes into them
+inputs_t = torch.zeros(N, 28, 28, device=device)
+conv1_t = torch.zeros(32, 28, 28, device=device)
+conv2_t = torch.zeros(64, 14, 14, device=device)
+outputs_t = torch.zeros(10, 28, 28, device=device)
+
+# one link per image: image i of each grid shows slice i of its tensor
+for grid, tensor in [
+    (inputs, inputs_t),
+    (conv1, conv1_t),
+    (conv2, conv2_t),
+    (outputs, outputs_t),
+]:
+    for i, g in enumerate(grid):
+        mv.register(tensor[i], g)
+
 
 class_avg = torch.zeros(10, 28, 28, device=device)
 EMA = 0.05
+
+
+def norm_channels(a):
+    return a / (a.flatten(1).amax(1)[:, None, None] + 1e-8)
 
 
 @torch.no_grad()
@@ -151,22 +149,13 @@ def refresh(model, x, sample=0):
     seen = (counts > 0).to(x.dtype)[:, None, None]  # skip empty classes
     class_avg.mul_(1 - EMA * seen).add_(means * (EMA * seen))
 
-    def norm_channels(a):
-        return a / (a.flatten(1).amax(1)[:, None, None] + 1e-8)
+    # flip each image's rows for display
+    inputs_t.copy_(x[:N, 0].flip(1))
+    conv1_t.copy_(norm_channels(a1[sample]).flip(1))
+    conv2_t.copy_(norm_channels(a2[sample]).flip(1))
+    outputs_t.copy_(class_avg.flip(1))
 
-    for i, t in enumerate(input_textures):
-        t.update(x[i, 0].flip(0).contiguous())
-
-    c1 = norm_channels(a1[sample])
-    for i, t in enumerate(conv1_textures):
-        t.update(c1[i].flip(0).contiguous())
-
-    c2 = norm_channels(a2[sample])
-    for i, t in enumerate(conv2_textures):
-        t.update(c2[i].flip(0).contiguous())
-
-    for i, t in enumerate(output_textures):
-        t.update(class_avg[i].flip(0).contiguous())
+    mv.update()
 
 
 mnist_fig.show()

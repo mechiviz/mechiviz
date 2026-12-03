@@ -1,58 +1,28 @@
-from typing import Any, Sequence
-
-import numpy as np
 import wgpu
 import pygfx as gfx
-from pygfx.renderers.wgpu.engine.update import ensure_wgpu_object
+from pygfx.renderers.wgpu.engine.update import ensure_wgpu_object, update_resource
 
 from ..device import SharedTensorBuffer
-
 
 DEFAULT_USAGE = (
     wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.VERTEX | wgpu.BufferUsage.STORAGE
 )
 
-_FORMAT_FOR_CHANNELS = {1: "f4", 2: "2xf4", 3: "3xf4", 4: "4xf4"}
-
 
 class _TensorBufferBase:
-    """Fixed-size pygfx vertex buffer written by a compute framework on the GPU.
+    def __init__(self, buffer: gfx.Buffer, usage: int = DEFAULT_USAGE):
+        if not isinstance(buffer, gfx.Buffer):
+            raise TypeError(f"expected gfx.Buffer, got {type(buffer).__name__}")
 
-    The buffer analog of `_TensorTextureBase`: owns everything pygfx-facing,
-    the gfx.Buffer wrapper, lazy resolution of the raw wgpu buffer, and
-    prepare(). Subclasses implement update() for a specific framework.
-    """
-
-    def __init__(self, shape: Sequence[int], usage: int = DEFAULT_USAGE):
-        n, c = self._parse_shape(shape)
-        self.nitems, self.n_channels = int(n), int(c)
+        self.buffer = buffer
         self.usage = usage
+        self._wgpu_buffer = self._resolve()
+        self.nitems, self.n_channels = self._buffer_shape(buffer)
 
-        self._gfx_buffer: Any | None = None
-        self._wgpu_buffer: Any | None = None
+        self.fmt = str(buffer.format)
+        self.nbytes = buffer.nbytes
 
-        self._apply_channels(self.n_channels)
-
-    @staticmethod
-    def _parse_shape(shape: Sequence[int]):
-        if len(shape) == 1:
-            (n,), c = shape, 1
-        elif len(shape) == 2:
-            n, c = shape
-        else:
-            raise ValueError(f"shape must be (N,) or (N, C), got {shape}")
-
-        if c not in _FORMAT_FOR_CHANNELS:
-            raise ValueError(f"channels must be 1-4, got {c}")
-        return n, c
-
-    def _apply_channels(self, c: int) -> None:
-        """Set the channel count and everything derived from it, then (re)allocate."""
-        self.n_channels = int(c)
-        self.fmt = _FORMAT_FOR_CHANNELS[self.n_channels]
-        self.itemsize = 4 * self.n_channels
-        self.nbytes = self.nitems * self.itemsize
-        self._alloc()  # backend-specific
+        self._alloc()
 
     def _alloc(self) -> None:
         raise NotImplementedError
@@ -60,45 +30,6 @@ class _TensorBufferBase:
     @property
     def format(self) -> str:
         return self.fmt
-
-    @property
-    def buffer(self):
-        """The `gfx.Buffer` to hand to a pygfx Geometry."""
-        if self._gfx_buffer is None:
-            data = np.zeros((self.nitems, self.n_channels), dtype=np.float32)
-            self._gfx_buffer = gfx.Buffer(data, usage=self.usage, force_contiguous=True)
-        return self._gfx_buffer
-
-    @buffer.setter
-    def buffer(self, buf):
-        """Adopt an existing gfx.Buffer (e.g. from a fastplotlib graphic)."""
-        if buf is None:
-            self._gfx_buffer = None
-            self._wgpu_buffer = None
-            return
-
-        if not isinstance(buf, gfx.Buffer):
-            raise TypeError(f"expected gfx.Buffer, got {type(buf).__name__}")
-
-        n, c = self._buffer_shape(buf)
-        if n != self.nitems:
-            raise ValueError(
-                f"buffer has {n} items, this wrapper is sized for {self.nitems}"
-            )
-
-        self._gfx_buffer = buf
-        self._wgpu_buffer = None
-
-        for attr in ("_wgpu_usage", "usage"):
-            if hasattr(buf, attr):
-                try:
-                    setattr(buf, attr, getattr(buf, attr) | self.usage)
-                except AttributeError:
-                    pass
-                break
-
-        if c != self.n_channels:
-            self._apply_channels(c)
 
     @staticmethod
     def _buffer_shape(buf) -> tuple[int, int]:
@@ -110,74 +41,93 @@ class _TensorBufferBase:
         return int(buf.nitems), c
 
     def _resolve(self):
-        """Get the underlying wgpu.GPUBuffer, materializing it if needed."""
-        if self._wgpu_buffer is None:
-            raw = ensure_wgpu_object(self.buffer)
-            if raw is None:
-                raise RuntimeError(
-                    "pygfx has not created the GPU buffer yet. Add this buffer "
-                    "to a scene and render one frame before calling update() - "
-                    "or call prepare() from inside your draw callback rather "
-                    "than during setup."
-                )
-            self._wgpu_buffer = raw
-        return self._wgpu_buffer
+        """Create the wgpu buffer with our usage flags and flush pending uploads."""
+        if self.buffer._wgpu_object is None:
+            # not created yet: pygfx creates it with these flags too
+            self.buffer._wgpu_usage |= self.usage
+        elif (self.buffer._wgpu_usage & self.usage) != self.usage:
+            raise RuntimeError(
+                "this buffer already exists on the GPU without the usage flags "
+                "mechiviz writes need"
+            )
 
-    def prepare(self) -> None:
-        """Force wgpu buffer resolution."""
-        self._resolve()
+        raw = ensure_wgpu_object(self.buffer)
+        update_resource(self.buffer)
+        return raw
 
     def _check_shape(self, shape) -> None:
         """Ensure shape of tensor being updated matches expected shape."""
-        shape = tuple(shape)
-        if len(shape) == 1:
-            shape = (shape[0], 1)
-        if shape != (self.nitems, self.n_channels):
+        if tuple(shape) != (self.nitems,):
             raise ValueError(
-                f"this buffer is {self.nitems}x{self.n_channels}, got a tensor "
-                f"of shape {shape}."
+                f"this buffer has {self.nitems} items, got a tensor with {shape[0]}."
             )
+
+    def _src_channels(self, src) -> int:
+        """Validate an update source and return how many channels it carries."""
+        shape = tuple(src.shape)
+        if len(shape) == 1:
+            c = 1
+        elif len(shape) == 2:
+            c = shape[1]
+        else:
+            raise ValueError(f"expected (N,) or (N, C), got shape {shape}")
+
+        self._check_shape(shape[:1])
+        if c > self.n_channels:
+            raise ValueError(
+                f"source has {c} channels but buffer format {self.fmt} "
+                f"stores {self.n_channels}."
+            )
+        return c
 
 
 class TorchTensorBuffer(_TensorBufferBase):
-    """torch backend: CUDA/Vulkan shared buffer + GPU-side blit into the vertex buffer."""
+    """torch backend: CUDA/Vulkan shared buffer + GPU-side copy into the buffer."""
 
-    def __init__(self, shape, device=None, usage: int = DEFAULT_USAGE):
+    def __init__(
+        self,
+        buffer: gfx.Buffer,
+        device=None,
+        usage: int = DEFAULT_USAGE,
+        fill: float = 1.0,
+    ):
         if device is None:
             device = gfx.renderers.wgpu.get_shared().device  # pygfx's wgpu device
         self.device = device
+        self.fill = fill
         self.buf = None
         self.view = None
-        super().__init__(shape, usage)
+        super().__init__(buffer, usage)
 
     def _alloc(self) -> None:
-        """(Re)allocate the shared buffer for the current channel count."""
-        if self.buf is not None:
-            self.buf.close()
-
+        """Allocate the shared buffer for the buffer's shape."""
         self.buf = SharedTensorBuffer(self.device, (self.nitems, self.n_channels))
         self.view = self.buf.view
-        # Fill once, not per frame: any channel the source doesn't carry (alpha,
-        # typically) keeps this value for the buffer's lifetime.
-        self.view.fill_(1.0)
+        self.view.fill_(self.fill)
 
-    def update(self, src, synchronize: bool = True) -> None:
-        """Copy a torch tensor into the vertex buffer without touching the host."""
+    def write(self, src) -> None:
+        """Torch side: copy ``src`` into the shared buffer (cast + contiguity + D2D)."""
+        c = self._src_channels(src)
         if src.ndim == 1:
             src = src[:, None]
-        self._check_shape(src.shape[:1] + (src.shape[1],))
-        c = src.shape[1]
+        self.view[:, :c].copy_(src)
 
-        self.view[:, :c].copy_(src)  # cast + contiguity + D2D in one
+    def encode(self, encoder) -> None:
+        """wgpu side: record the copy from the shared buffer into the buffer."""
+        encoder.copy_buffer_to_buffer(
+            self.buf.gpu_buffer, 0, self._wgpu_buffer, 0, self.nbytes
+        )
+
+    def update(self, src, synchronize: bool = True) -> None:
+        """Write ``src`` and copy it into the buffer with its own submit."""
+        self.write(src)
         self.buf._event.record()
         if synchronize:
-            self.buf.sync()  # v1 coarse sync: CUDA done before the blit reads
+            self.buf.sync()  # v1 coarse sync: CUDA done before the copy reads
 
-        enc = self.device.create_command_encoder()
-        enc.copy_buffer_to_buffer(
-            self.buf.gpu_buffer, 0, self._resolve(), 0, self.nbytes
-        )
-        self.device.queue.submit([enc.finish()])
+        encoder = self.device.create_command_encoder()
+        self.encode(encoder)
+        self.device.queue.submit([encoder.finish()])
 
     def close(self):
         if self.buf is not None:
