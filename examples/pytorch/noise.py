@@ -2,10 +2,9 @@
 
 import mechiviz as mv
 import fastplotlib as fpl
-import wgpu
 import torch
 
-SIZE = 64  # 64 f32 per row = 256 bytes -> already row-aligned, no padding
+SIZE = 64
 
 
 class NoiseModel:
@@ -35,13 +34,12 @@ image_graphic = figure[0, 0].add_image(
     cmap="gray",
     vmin=0,
     vmax=1,
-    texture_usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
 )
 
-# create a texture
-tex = mv.TorchTensorTexture(shape=model.state.shape)
-# link the image_graphic texture to the shared texture
-tex.texture = image_graphic.data.buffer[0, 0]
+# register the tensor and graphic
+# creates the shared buffer under the hood and links the
+# model tensor to the graphic through the shared buffer
+mv.register(model.state, image_graphic)
 
 
 label = figure[0, 0].add_text(
@@ -60,7 +58,8 @@ def animate():
         return
 
     model.train_step()
-    tex.update(model.state)
+    # update the visualization
+    mv.update()
     if model.step % 60 == 0:
         print(f"step {model.step}")
 
