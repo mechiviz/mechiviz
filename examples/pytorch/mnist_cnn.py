@@ -109,14 +109,10 @@ conv2_t = torch.zeros(64, 14, 14, device=device)
 outputs_t = torch.zeros(10, 28, 28, device=device)
 
 # one link per image: image i of each grid shows slice i of its tensor
-for grid, tensor in [
-    (inputs, inputs_t),
-    (conv1, conv1_t),
-    (conv2, conv2_t),
-    (outputs, outputs_t),
-]:
-    for i, g in enumerate(grid):
-        mv.register(tensor[i], g)
+mv.register(
+    [*inputs_t, *conv1_t, *conv2_t, *outputs_t],
+    [*inputs, *conv1, *conv2, *outputs],
+)
 
 
 class_avg = torch.zeros(10, 28, 28, device=device)

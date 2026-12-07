@@ -1,7 +1,6 @@
 import atexit
 import warnings
 from dataclasses import dataclass
-from typing import Callable
 
 import torch
 from fastplotlib.graphics import ImageGraphic, LineGraphic, ScatterGraphic
@@ -15,7 +14,6 @@ __all__ = ["Registry", "register", "update", "deregister"]
 class _Entry:
     wrapper: TorchTensorBuffer | TorchTensorTexture
     tensor: torch.Tensor
-    fn: Callable | None = None  # transform, None shows the tensor as is
 
 
 class Registry:
@@ -24,36 +22,48 @@ class Registry:
     def __init__(self):
         self._entries: dict = {}
 
-    def register(self, tensor: torch.Tensor, graphic):
-        """Link ``tensor`` to ``graphic``'s data.
+    def register(self, tensors, graphics):
+        """Link tensors to graphics' data; each tensor is shown as is.
 
-        As a plain call the tensor is shown as is. As a decorator, the decorated
-        function is the transform: it gets the tensor and returns what to show.
-        The function is returned unchanged.
+        One tensor and one graphic, or a list/tuple of each of the same length,
+        linked pairwise. Every pair is checked before any is registered, so a bad
+        pair registers nothing.
         """
-        _check_tensor(tensor)
+        if not isinstance(tensors, (list, tuple)):
+            tensors = [tensors]
+        if not isinstance(graphics, (list, tuple)):
+            graphics = [graphics]
+        if len(tensors) != len(graphics):
+            raise ValueError(f"got {len(tensors)} tensors but {len(graphics)} graphics")
 
-        self.deregister(graphic)  # replace any old link
-        entry = _Entry(_adopt(graphic), tensor)
-        self._entries[graphic] = entry
+        # check every pair first; each wrapper allocates a shared buffer
+        new = []
+        try:
+            for tensor, graphic in zip(tensors, graphics):
+                _check_tensor(tensor)
+                wrapper = _adopt(graphic)
+                new.append((graphic, _Entry(wrapper, tensor)))
+                wrapper._src_channels(tensor)  # same shape checks as every write
+        except Exception:
+            for _, entry in new:
+                entry.wrapper.close()
+            raise
 
-        def set_transform(fn):
-            entry.fn = fn
-            return fn
-
-        return set_transform
+        for graphic, entry in new:
+            self.deregister(graphic)  # replace any old link
+            self._entries[graphic] = entry
 
     def update(self, *graphics):
-        """Group update: run transforms and copy the results into their graphics.
+        """Group update: copy each registered tensor into its graphic.
 
         No arguments: every registered graphic. With graphics: just those. All
         the writes share one CUDA sync, one command encoder and one queue submit.
         """
         explicit = len(graphics) > 0
         if not explicit:
-            graphics = list(self._entries)  # a copy, transforms may (de)register
+            graphics = list(self._entries)
 
-        # 1. torch side: run transforms and write into the shared buffers
+        # 1. torch side: write into the shared buffers
         written = []
         with torch.no_grad():
             for graphic in graphics:
@@ -61,22 +71,13 @@ class Registry:
                 if entry is None:
                     if explicit:
                         raise KeyError(f"{graphic} is not registered with mechiviz")
-                    continue  # deregistered during this update
+                    continue
 
                 if graphic.deleted:
                     self.deregister(graphic)
                     continue
 
-                out = entry.tensor if entry.fn is None else entry.fn(entry.tensor)
-                try:
-                    entry.wrapper.write(torch.as_tensor(out))
-                except ValueError as e:
-                    fn = entry.fn.__name__ if entry.fn is not None else "no transform"
-                    name = f" {graphic.name!r}" if graphic.name else ""
-                    raise ValueError(
-                        f"{e} ({fn} -> {type(graphic).__name__}{name})"
-                    ) from e
-
+                entry.wrapper.write(entry.tensor)
                 written.append(entry)
 
         if not written:
@@ -93,10 +94,7 @@ class Registry:
         device.queue.submit([encoder.finish()])
 
     def deregister(self, *graphics):
-        """Stop updating graphics and free their shared buffers. No arguments: all.
-
-        Graphics keep their last frame, since mechiviz copies into their own buffers.
-        """
+        """Stop updating graphics and free their shared buffers. No arguments: all."""
         if not graphics:
             graphics = list(self._entries)
 
@@ -107,18 +105,8 @@ class Registry:
 
 
 def _check_tensor(tensor):
-    """Warn about tensors that will never update, or that update through a slow path."""
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"expected a torch.Tensor, got {type(tensor).__name__}")
-
-    # stacklevel=3 points the warnings at the user's register() call
-    if tensor.grad_fn is not None and not tensor._is_view():
-        warnings.warn(
-            "this tensor looks like an activation from a single forward pass, so it "
-            "will never change; register a persistent tensor and copy_() new "
-            "activations into it each step",
-            stacklevel=3,
-        )
 
     if tensor.device != torch.device("cuda", torch.cuda.current_device()):
         warnings.warn(
@@ -140,7 +128,7 @@ def _adopt(graphic):
         return TorchTensorTexture(textures.flat[0])
 
     if isinstance(graphic, (LineGraphic, ScatterGraphic)):
-        # fill=0.0 keeps z at 0 when a transform returns 2D positions
+        # fill=0.0 keeps z at 0 when the tensor holds 2D positions
         return TorchTensorBuffer(graphic.data._fpl_buffer, fill=0.0)
 
     raise TypeError(
