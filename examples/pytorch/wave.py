@@ -45,11 +45,10 @@ lc = figure[0, 0].add_line_stack(
     thickness=2.0,
 )
 
-# create a buffer per line
-bufs = [mv.TorchTensorBuffer(shape=g.data.value.shape) for g in lc.graphics]
-# link each line graphic's positions to its shared buffer
-for buf, g in zip(bufs, lc.graphics):
-    buf.buffer = g.data.buffer
+
+# register the graphics to model data through shared buffer link
+for i, g in enumerate(lc.graphics):
+    mv.register(model.positions[i], g)
 
 label = figure[0, 0].add_text(
     text="waves, pytorch -> wgpu",
@@ -68,8 +67,8 @@ def animate():
         return
 
     model.train_step()
-    for i, buf in enumerate(bufs):
-        buf.update(model.positions[i], synchronize=True)
+    # update the graphics with new model data
+    mv.update()
     if model.step % 60 == 0:
         print(f"step {model.step}")
 
